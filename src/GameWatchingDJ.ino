@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://score-sync-dj.base44.app/functions/analyzeFr
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.7.0";
+const char* FIRMWARE_VERSION = "1.7.1";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -726,7 +726,10 @@ void rokuKey(const char* key) {
   int st = h.POST((uint8_t*)nullptr, 0); h.end();
   if (st != 200) remoteLog(String("roku ") + key + " failed: HTTP " + st + " (is Control by mobile apps set to Enabled?)");
 }
+String jsonString(const String& json, const char* key);
 void applyTvMute(const String& resp) {
+  String manual = jsonString(resp, "roku_ip");   // owner typed the TV's address in the app
+  if (manual.length() >= 7 && manual.length() <= 15 && manual != rokuIp) { rokuIp = manual; remoteLog("roku tv address set from app: " + rokuIp); }
   int k = resp.indexOf("\"tv_mute\"");
   if (k < 0) return;
   bool want = resp.indexOf("true", k) >= 0 && resp.indexOf("true", k) < k + 16;
