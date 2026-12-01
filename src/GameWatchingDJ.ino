@@ -53,6 +53,7 @@
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 #include <WiFiServer.h>
+#include <WiFiUdp.h>
 void remoteLog(const String& msg);
 void checkForUpdate();
 
@@ -64,7 +65,7 @@ const char* SNAPSHOT_URL = "https://score-sync-dj.base44.app/functions/analyzeFr
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.6.2";
+const char* FIRMWARE_VERSION = "1.7.0";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -689,6 +690,49 @@ static void liveTask(void*) {
   }
 }
 
+
+// ========================= ROKU TV (wireless mode test) =================
+// Finds a Roku TV on the home Wi-Fi (SSDP) and mutes/unmutes it when the app asks
+// ("tv_mute": true/false in the check reply). Relay units never get tv_mute, so nothing changes for them.
+String rokuIp = "";
+bool rokuMuted = false;          // our belief; Roku's mute is a toggle with no read-back
+void findRoku() {
+  WiFiUDP udp;
+  if (!udp.begin(1901)) return;
+  const char* req = "M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: \"ssdp:discover\"\r\nST: roku:ecp\r\nMX: 2\r\n\r\n";
+  for (int t = 0; t < 2 && rokuIp.length() == 0; t++) {
+    udp.beginPacket(IPAddress(239,255,255,250), 1900);
+    udp.write((const uint8_t*)req, strlen(req));
+    udp.endPacket();
+    unsigned long start = millis();
+    while (millis() - start < 2500 && rokuIp.length() == 0) {
+      int n = udp.parsePacket();
+      if (n > 0) {
+        char buf[512]; int len = udp.read(buf, sizeof(buf) - 1); buf[len > 0 ? len : 0] = 0;
+        String r(buf); r.toLowerCase();
+        int k = r.indexOf("location: http://");
+        if (k >= 0) { int a = k + 17; int b = r.indexOf(':', a); if (b > a) rokuIp = r.substring(a, b); }
+      }
+      delay(20);
+    }
+  }
+  udp.stop();
+  remoteLog(rokuIp.length() ? "roku tv found at " + rokuIp : String("no roku tv found on this wi-fi"));
+}
+void rokuKey(const char* key) {
+  if (rokuIp.length() == 0) return;
+  WiFiClient c; HTTPClient h; h.setTimeout(2000);
+  if (!h.begin(c, "http://" + rokuIp + ":8060/keypress/" + key)) return;
+  int st = h.POST((uint8_t*)nullptr, 0); h.end();
+  if (st != 200) remoteLog(String("roku ") + key + " failed: HTTP " + st + " (is Control by mobile apps set to Enabled?)");
+}
+void applyTvMute(const String& resp) {
+  int k = resp.indexOf("\"tv_mute\"");
+  if (k < 0) return;
+  bool want = resp.indexOf("true", k) >= 0 && resp.indexOf("true", k) < k + 16;
+  if (want != rokuMuted) { rokuKey("VolumeMute"); rokuMuted = want; }
+}
+
 // ========================= SNAPSHOTS =================================
 unsigned long uploadsOk = 0, uploadsFailed = 0, uploadsRetried = 0;   // since boot, reported to the app
 unsigned long lastGoodCheckMs = 0;
@@ -699,6 +743,7 @@ void handleFailure() {
   if (consecutiveFailures >= MAX_FAILURES_BEFORE_TV || tooLong) {
     ledMode = LED_ERROR;
     setAudio(AUDIO_TV);  // safe default: never leave the game muted
+    if (rokuMuted) { rokuKey("VolumeMute"); rokuMuted = false; }   // wireless mode: unmute the TV too
   }
 }
 
@@ -746,6 +791,7 @@ void sendSnapshot() {
   snapHttp.addHeader("X-Upload-Ok", String(uploadsOk));
   snapHttp.addHeader("X-Upload-Failed", String(uploadsFailed));
   snapHttp.addHeader("X-Upload-Retried", String(uploadsRetried));
+  if (rokuIp.length()) snapHttp.addHeader("X-Roku-Ip", rokuIp);
 
   lastFrameLen = fb->len;
   status = snapHttp.POST(fb->buf, fb->len);
@@ -762,6 +808,7 @@ void sendSnapshot() {
       if (millis() - lastOk > 60000) { lastOk = millis(); remoteLog("check reply: " + resp.substring(0, 200)); } }
     String action = jsonString(resp, "action");   // expects {"action":"music"} or {"action":"tv"}
     action.toLowerCase();
+    applyTvMute(resp);
     if (action == "music") setAudio(AUDIO_MUSIC);
     else if (action == "tv") setAudio(AUDIO_TV);
     else if (action != "hold") {
@@ -883,6 +930,7 @@ void setup() {
 
   ledMode = LED_OK;
   printStatus();
+  findRoku();
   remoteLog(String("boot ok on ") + BOARD_NAME + ", Wi-Fi " + WiFi.SSID() + " " + String(WiFi.RSSI()) + " dBm, reset reason " + resetReasonText + ", tx power " + String((int)gTxPower / 4.0, 1) + " dBm");
 
   remoteLog(relayPolarityInfo);
