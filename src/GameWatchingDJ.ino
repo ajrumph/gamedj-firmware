@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://score-sync-dj.base44.app/functions/analyzeFr
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.7.1";
+const char* FIRMWARE_VERSION = "1.7.2";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -696,28 +696,58 @@ static void liveTask(void*) {
 // ("tv_mute": true/false in the check reply). Relay units never get tv_mute, so nothing changes for them.
 String rokuIp = "";
 bool rokuMuted = false;          // our belief; Roku's mute is a toggle with no read-back
+String rokuList = "";            // "ip|name;ip|name" for the app's "Which TV is this?" picker
+String rokuTag(const String& x, const char* tag) {
+  String o = String("<") + tag + ">", c = String("</") + tag + ">";
+  int i = x.indexOf(o); if (i < 0) return ""; i += o.length();
+  int j = x.indexOf(c, i); if (j < 0) return "";
+  return x.substring(i, j);
+}
+String rokuName(const String& ip) {
+  WiFiClient c; HTTPClient h; h.setTimeout(1500);
+  if (!h.begin(c, "http://" + ip + ":8060/query/device-info")) return "";
+  int st = h.GET(); String body = st == 200 ? h.getString() : ""; h.end();
+  String n = rokuTag(body, "user-device-name");
+  if (n.length() == 0) n = rokuTag(body, "friendly-device-name");
+  if (n.length() == 0) n = rokuTag(body, "model-name");
+  String loc = rokuTag(body, "user-device-location");
+  if (loc.length() && n.indexOf(loc) < 0) n += " (" + loc + ")";
+  String out; for (unsigned i = 0; i < n.length() && out.length() < 40; i++) { char ch = n[i]; if (ch >= 32 && ch < 127 && ch != ';' && ch != '|') out += ch; }
+  return out;
+}
 void findRoku() {
   WiFiUDP udp;
   if (!udp.begin(1901)) return;
   const char* req = "M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: \"ssdp:discover\"\r\nST: roku:ecp\r\nMX: 2\r\n\r\n";
-  for (int t = 0; t < 2 && rokuIp.length() == 0; t++) {
+  String ips[6]; int count = 0;
+  for (int t = 0; t < 2; t++) {
     udp.beginPacket(IPAddress(239,255,255,250), 1900);
     udp.write((const uint8_t*)req, strlen(req));
     udp.endPacket();
     unsigned long start = millis();
-    while (millis() - start < 2500 && rokuIp.length() == 0) {
+    while (millis() - start < 2500) {
       int n = udp.parsePacket();
       if (n > 0) {
         char buf[512]; int len = udp.read(buf, sizeof(buf) - 1); buf[len > 0 ? len : 0] = 0;
         String r(buf); r.toLowerCase();
         int k = r.indexOf("location: http://");
-        if (k >= 0) { int a = k + 17; int b = r.indexOf(':', a); if (b > a) rokuIp = r.substring(a, b); }
+        if (k >= 0) { int a2 = k + 17; int b2 = r.indexOf(':', a2);
+          if (b2 > a2) { String ip = r.substring(a2, b2); bool dup = false;
+            for (int i = 0; i < count; i++) if (ips[i] == ip) dup = true;
+            if (!dup && count < 6) ips[count++] = ip; } }
       }
       delay(20);
     }
   }
   udp.stop();
-  remoteLog(rokuIp.length() ? "roku tv found at " + rokuIp : String("no roku tv found on this wi-fi"));
+  rokuList = "";
+  for (int i = 0; i < count; i++) {
+    String nm = rokuName(ips[i]);
+    if (rokuList.length()) rokuList += ";";
+    rokuList += ips[i] + "|" + (nm.length() ? nm : String("Roku TV"));
+  }
+  if (rokuIp.length() == 0 && count > 0) rokuIp = ips[0];   // until the owner picks one in the app
+  remoteLog(count ? "roku tvs found: " + rokuList : String("no roku tv found on this wi-fi"));
 }
 void rokuKey(const char* key) {
   if (rokuIp.length() == 0) return;
@@ -795,6 +825,7 @@ void sendSnapshot() {
   snapHttp.addHeader("X-Upload-Failed", String(uploadsFailed));
   snapHttp.addHeader("X-Upload-Retried", String(uploadsRetried));
   if (rokuIp.length()) snapHttp.addHeader("X-Roku-Ip", rokuIp);
+  if (rokuList.length()) snapHttp.addHeader("X-Roku-List", rokuList.substring(0, 400));
 
   lastFrameLen = fb->len;
   status = snapHttp.POST(fb->buf, fb->len);
