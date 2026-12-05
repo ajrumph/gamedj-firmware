@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://score-sync-dj.base44.app/functions/analyzeFr
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.8.0";
+const char* FIRMWARE_VERSION = "1.8.1";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -719,7 +719,7 @@ void findRoku() {
   WiFiUDP udp;
   if (!udp.begin(1901)) return;
   const char* req = "M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: \"ssdp:discover\"\r\nST: roku:ecp\r\nMX: 2\r\n\r\n";
-  String ips[6]; int count = 0;
+  String ips[10]; int count = 0;
   for (int t = 0; t < 2; t++) {
     udp.beginPacket(IPAddress(239,255,255,250), 1900);
     udp.write((const uint8_t*)req, strlen(req));
@@ -734,7 +734,7 @@ void findRoku() {
         if (k >= 0) { int a2 = k + 17; int b2 = r.indexOf(':', a2);
           if (b2 > a2) { String ip = r.substring(a2, b2); bool dup = false;
             for (int i = 0; i < count; i++) if (ips[i] == ip) dup = true;
-            if (!dup && count < 6) ips[count++] = ip; } }
+            if (!dup && count < 10) ips[count++] = ip; } }
       }
       delay(20);
     }
@@ -749,12 +749,24 @@ void findRoku() {
   if (rokuIp.length() == 0 && count > 0) rokuIp = ips[0];   // until the owner picks one in the app
   remoteLog(count ? "roku tvs found: " + rokuList : String("no roku tv found on this wi-fi"));
 }
-void rokuKey(const char* key) {
-  if (rokuIp.length() == 0) return;
-  WiFiClient c; HTTPClient h; h.setTimeout(2000);
-  if (!h.begin(c, "http://" + rokuIp + ":8060/keypress/" + key)) return;
-  int st = h.POST((uint8_t*)nullptr, 0); h.end();
-  if (st != 200) remoteLog(String("roku ") + key + " failed: HTTP " + st + " (is Control by mobile apps set to Enabled?)");
+bool rokuKey(const char* key) {
+  if (rokuIp.length() == 0) return false;
+  int st = 0;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    WiFiClient c; HTTPClient h; h.setTimeout(2000);
+    if (!h.begin(c, "http://" + rokuIp + ":8060/keypress/" + key)) return false;
+    st = h.POST((uint8_t*)nullptr, 0); h.end();
+    if (st == 200) return true;
+    if (st == 403) break;   // TV refuses commands: a retry will not help
+    delay(300);
+  }
+  static unsigned long lastErrLog = 0;
+  if (millis() - lastErrLog > 30000) {
+    lastErrLog = millis();
+    remoteLog(String("roku ") + key + " failed at " + rokuIp + ": HTTP " + st +
+              (st == 403 ? " (TV blocks it: set Control by mobile apps to Default or Permissive)" : " (TV off, wrong address, or not reachable)"));
+  }
+  return false;
 }
 String jsonString(const String& json, const char* key);
 void applyTvMute(const String& resp) {
@@ -763,7 +775,7 @@ void applyTvMute(const String& resp) {
   int k = resp.indexOf("\"tv_mute\"");
   if (k < 0) return;
   bool want = resp.indexOf("true", k) >= 0 && resp.indexOf("true", k) < k + 16;
-  if (want != rokuMuted) { rokuKey("VolumeMute"); rokuMuted = want; }
+  if (want != rokuMuted) { if (rokuKey("VolumeMute")) rokuMuted = want; }   // belief only changes when the TV said OK; otherwise retry on the next check
 }
 
 // ========================= SNAPSHOTS =================================
@@ -776,7 +788,7 @@ void handleFailure() {
   if (consecutiveFailures >= MAX_FAILURES_BEFORE_TV || tooLong) {
     ledMode = LED_ERROR;
     setAudio(AUDIO_TV);  // safe default: never leave the game muted
-    if (rokuMuted) { rokuKey("VolumeMute"); rokuMuted = false; }   // wireless mode: unmute the TV too
+    if (rokuMuted) { if (rokuKey("VolumeMute")) rokuMuted = false; }   // wireless mode: unmute the TV too
   }
 }
 
@@ -825,7 +837,7 @@ void sendSnapshot() {
   snapHttp.addHeader("X-Upload-Failed", String(uploadsFailed));
   snapHttp.addHeader("X-Upload-Retried", String(uploadsRetried));
   if (rokuIp.length()) snapHttp.addHeader("X-Roku-Ip", rokuIp);
-  if (rokuList.length()) snapHttp.addHeader("X-Roku-List", rokuList.substring(0, 400));
+  if (rokuList.length()) snapHttp.addHeader("X-Roku-List", rokuList.substring(0, 700));
 
   lastFrameLen = fb->len;
   status = snapHttp.POST(fb->buf, fb->len);
@@ -1030,6 +1042,11 @@ void loop() {
     lastUpdateCheck = millis();
     checkForUpdate();
   }
+
+  // Every 10 minutes, only during game audio with the TV unmuted (the scan takes about 6 s):
+  // picks up TVs that were off or added after boot, and keeps the app's TV list fresh.
+  { static unsigned long lastScan = millis();
+    if (millis() - lastScan >= 600000UL && audioSource == AUDIO_TV && !rokuMuted) { lastScan = millis(); findRoku(); } }
 
   unsigned long since = millis() - lastShot;
   bool due = since >= snapshotIntervalMs;
