@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://score-sync-dj.base44.app/functions/analyzeFr
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.8.1";
+const char* FIRMWARE_VERSION = "1.8.2";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -459,6 +459,36 @@ bool joinKnownNetworks(unsigned long timeoutMs) {
   WiFi.mode(WIFI_STA);
   lowerTxPower();
   return multi.run(timeoutMs) == WL_CONNECTED;
+}
+
+// Auto-roam: the Wi-Fi chip stays on its first network until it drops, even when a remembered
+// network is much stronger. Every minute on weak signal (and only on game audio, the scan takes
+// ~2 s), look for a remembered network at least 10 dB stronger and move to it.
+void roamCheck() {
+  static unsigned long lastCheck = millis();
+  if (millis() - lastCheck < 60000UL) return;
+  lastCheck = millis();
+  if (audioSource != AUDIO_TV || WiFi.status() != WL_CONNECTED) return;
+  int cur = WiFi.RSSI();
+  if (cur > -72) return;
+  int saved = 0; for (int i = 0; i < MAX_NETS; i++) if (netSsid(i).length()) saved++;
+  if (saved < 2) return;   // nothing else to move to
+  int n = WiFi.scanNetworks(false, false, false, 300);
+  int best = -127; String bestSsid;
+  for (int i = 0; i < n; i++) {
+    String name = WiFi.SSID(i);
+    for (int j = 0; j < MAX_NETS; j++) if (name.length() && name == netSsid(j) && WiFi.RSSI(i) > best) { best = WiFi.RSSI(i); bestSsid = name; }
+  }
+  WiFi.scanDelete();
+  if (bestSsid.length() && best >= cur + 10) {
+    remoteLog("wifi roam: " + WiFi.SSID() + " " + String(cur) + " dBm -> " + bestSsid + " " + String(best) + " dBm");
+    WiFi.disconnect();
+    delay(200);
+    if (!joinKnownNetworks(15000)) WiFi.begin();
+  } else {
+    static unsigned long lastNote = 0;
+    if (millis() - lastNote > 600000UL) { lastNote = millis(); remoteLog("weak wifi " + String(cur) + " dBm on " + WiFi.SSID() + ", no stronger remembered network (" + String(saved) + " saved)"); }
+  }
 }
 
 bool trySavedWiFi(unsigned long timeoutMs) {
@@ -1047,6 +1077,8 @@ void loop() {
   // picks up TVs that were off or added after boot, and keeps the app's TV list fresh.
   { static unsigned long lastScan = millis();
     if (millis() - lastScan >= 600000UL && audioSource == AUDIO_TV && !rokuMuted) { lastScan = millis(); findRoku(); } }
+
+  roamCheck();
 
   unsigned long since = millis() - lastShot;
   bool due = since >= snapshotIntervalMs;
