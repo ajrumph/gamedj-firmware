@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://score-sync-dj.base44.app/functions/analyzeFr
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.7.2";
+const char* FIRMWARE_VERSION = "1.8.0";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -261,7 +261,7 @@ long jsonSecondsAsMs(const String& body, const char* key) {
 // footage) via "next_in_seconds"; clamped so a bad reply can never starve
 // or flood it. Missing field -> the original 3 s cadence.
 unsigned long snapshotIntervalMs = 3000;
-const unsigned long MIN_INTERVAL_MS = 1000, MAX_INTERVAL_MS = 12000;  // 1.5.0: floor lowered to 1 s
+const unsigned long MIN_INTERVAL_MS = 1000, MAX_INTERVAL_MS = 30000;  // 1.8.0: ceiling raised to 30 s for smart pacing
 
 void remoteLog(const String& msg) {
   Serial.println("[log] " + msg);
