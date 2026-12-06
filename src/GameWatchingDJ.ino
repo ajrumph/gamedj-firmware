@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://score-sync-dj.base44.app/functions/analyzeFr
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.8.2";
+const char* FIRMWARE_VERSION = "1.8.3";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -604,6 +604,14 @@ void checkForUpdate() {
 }
 
 // =========================== CAMERA ==================================
+// Upside-down mounting: the owner turns on "Camera is upside down" in the app and the unit
+// rotates the picture 180 degrees at the sensor (vertical flip + mirror), so the AI and the
+// preview both see it upright. Remembered across restarts.
+bool camFlip = false;
+void setCamFlip(bool on) {
+  sensor_t* sensor = esp_camera_sensor_get();
+  if (sensor) { sensor->set_vflip(sensor, on ? 1 : 0); sensor->set_hmirror(sensor, on ? 1 : 0); }
+}
 bool initCamera() {
   camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -634,6 +642,8 @@ bool initCamera() {
     return false;
   }
 
+  camFlip = prefs.getBool("flip", false);
+  setCamFlip(camFlip);
   return true;
 }
 
@@ -799,6 +809,17 @@ bool rokuKey(const char* key) {
   return false;
 }
 String jsonString(const String& json, const char* key);
+void applyCameraFlip(const String& resp) {
+  int k = resp.indexOf("\"camera_flip\"");
+  if (k < 0) return;   // older app replies carry no setting: leave as is
+  int t = resp.indexOf("true", k);
+  bool want = t >= 0 && t < k + 18;
+  if (want == camFlip) return;
+  camFlip = want;
+  prefs.putBool("flip", camFlip);
+  setCamFlip(camFlip);
+  remoteLog(String("camera picture rotated 180: ") + (camFlip ? "on" : "off"));
+}
 void applyTvMute(const String& resp) {
   String manual = jsonString(resp, "roku_ip");   // owner typed the TV's address in the app
   if (manual.length() >= 7 && manual.length() <= 15 && manual != rokuIp) { rokuIp = manual; remoteLog("roku tv address set from app: " + rokuIp); }
@@ -884,6 +905,7 @@ void sendSnapshot() {
       if (millis() - lastOk > 60000) { lastOk = millis(); remoteLog("check reply: " + resp.substring(0, 200)); } }
     String action = jsonString(resp, "action");   // expects {"action":"music"} or {"action":"tv"}
     action.toLowerCase();
+    applyCameraFlip(resp);
     applyTvMute(resp);
     if (action == "music") setAudio(AUDIO_MUSIC);
     else if (action == "tv") setAudio(AUDIO_TV);
