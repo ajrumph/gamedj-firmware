@@ -58,14 +58,14 @@ void remoteLog(const String& msg);
 void checkForUpdate();
 
 // ====================== SETTINGS — CHANGE THESE ======================
-// Base44 function addresses (score-sync-dj)
-const char* REGISTER_URL = "https://score-sync-dj.base44.app/functions/registerDevice";
-const char* SNAPSHOT_URL = "https://score-sync-dj.base44.app/functions/analyzeFrame";
+// Base44 function addresses (custom domain mygamedj.com)
+const char* REGISTER_URL = "https://mygamedj.com/functions/registerDevice";
+const char* SNAPSHOT_URL = "https://mygamedj.com/functions/analyzeFrame";
 // PIN_TEST=1 builds a bench-test firmware: after boot and the update check it
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.8.3";
+const char* FIRMWARE_VERSION = "1.8.4";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
