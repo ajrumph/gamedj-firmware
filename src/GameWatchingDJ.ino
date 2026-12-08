@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://mygamedj.com/functions/analyzeFrame";
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.8.4";
+const char* FIRMWARE_VERSION = "1.8.5";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -735,6 +735,7 @@ static void liveTask(void*) {
 // Finds a Roku TV on the home Wi-Fi (SSDP) and mutes/unmutes it when the app asks
 // ("tv_mute": true/false in the check reply). Relay units never get tv_mute, so nothing changes for them.
 String rokuIp = "";
+unsigned long rokuKeyOk = 0, rokuKeyFail = 0; int rokuLastStatus = 0;   // Roku key results, reported to the app
 bool rokuMuted = false;          // our belief; Roku's mute is a toggle with no read-back
 String rokuList = "";            // "ip|name;ip|name" for the app's "Which TV is this?" picker
 String rokuTag(const String& x, const char* tag) {
@@ -796,10 +797,12 @@ bool rokuKey(const char* key) {
     WiFiClient c; HTTPClient h; h.setTimeout(2000);
     if (!h.begin(c, "http://" + rokuIp + ":8060/keypress/" + key)) return false;
     st = h.POST((uint8_t*)nullptr, 0); h.end();
-    if (st == 200) return true;
+    rokuLastStatus = st;
+    if (st == 200) { rokuKeyOk++; return true; }
     if (st == 403) break;   // TV refuses commands: a retry will not help
     delay(300);
   }
+  rokuKeyFail++;
   static unsigned long lastErrLog = 0;
   if (millis() - lastErrLog > 30000) {
     lastErrLog = millis();
@@ -887,6 +890,9 @@ void sendSnapshot() {
   snapHttp.addHeader("X-Upload-Ok", String(uploadsOk));
   snapHttp.addHeader("X-Upload-Failed", String(uploadsFailed));
   snapHttp.addHeader("X-Upload-Retried", String(uploadsRetried));
+  snapHttp.addHeader("X-Roku-Key-Ok", String(rokuKeyOk));
+  snapHttp.addHeader("X-Roku-Key-Fail", String(rokuKeyFail));
+  snapHttp.addHeader("X-Roku-Key-Status", String(rokuLastStatus));
   if (rokuIp.length()) snapHttp.addHeader("X-Roku-Ip", rokuIp);
   if (rokuList.length()) snapHttp.addHeader("X-Roku-List", rokuList.substring(0, 700));
 
@@ -1023,8 +1029,8 @@ void setup() {
 
   tlsClient.setInsecure();       // TODO for wide release: pin Base44's root certificate
   snapHttp.setReuse(true);       // keep the HTTPS connection open between snapshots
-  tlsClient.setTimeout(4);        // seconds: give up on a stalled connect quickly
-  snapHttp.setTimeout(4000);      // a normal answer takes ~1.2 s; don't sit 10 s on a stalled upload
+  tlsClient.setTimeout(6);        // seconds: give up on a stalled connect
+  snapHttp.setTimeout(8000);      // answers take 3-6 s at times; 4 s caused false failures and restarts
 
   ledMode = LED_OK;
   printStatus();
