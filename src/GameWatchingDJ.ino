@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://mygamedj.com/functions/analyzeFrame";
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.8.5";
+const char* FIRMWARE_VERSION = "1.9.0";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -812,6 +812,188 @@ bool rokuKey(const char* key) {
   return false;
 }
 String jsonString(const String& json, const char* key);
+
+// ========================= OTHER TV BRANDS (1.9.0) =======================
+// The app sends "tv_brand" (roku | samsung | lg) and the TV address ("roku_ip", any brand).
+// Samsung (2016+) and LG webOS need a one-time approval on the TV; the app asks for it with
+// "tv_pair": true and the unit keeps the key the TV hands back. Roku behaviour is unchanged.
+String tvBrand = "roku";
+String tvKey = "";               // Samsung token or LG client-key, saved per TV address
+String tvPairState = "none";     // none | waiting | paired | failed  (reported to the app)
+String tvList = "";              // "brand|ip|name;..." for non-Roku TVs found on the Wi-Fi
+
+static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+String b64(const uint8_t* d, size_t n) {
+  String o; for (size_t i = 0; i < n; i += 3) {
+    uint32_t v = d[i] << 16 | (i + 1 < n ? d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
+    o += B64[(v >> 18) & 63]; o += B64[(v >> 12) & 63];
+    o += i + 1 < n ? B64[(v >> 6) & 63] : '='; o += i + 2 < n ? B64[v & 63] : '='; }
+  return o;
+}
+
+// Tiny WebSocket client: one connection, text frames only. Good enough for Samsung and LG remotes.
+struct MiniWs {
+  WiFiClient plain; WiFiClientSecure tls; Client* c = nullptr;
+  bool open(const String& host, uint16_t port, bool secure, const String& path) {
+    if (secure) { tls.setInsecure(); tls.setTimeout(5); c = &tls; } else { plain.setTimeout(5); c = &plain; }
+    if (secure ? !tls.connect(host.c_str(), port) : !plain.connect(host.c_str(), port)) return false;
+    uint8_t k[16]; for (int i = 0; i < 16; i++) k[i] = esp_random() & 0xFF;
+    c->print(String("GET ") + path + " HTTP/1.1\r\nHost: " + host + ":" + port +
+             "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + b64(k, 16) +
+             "\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    String line = readLine(4000);
+    if (line.indexOf(" 101") < 0) { close(); return false; }
+    while (true) { String h = readLine(2000); if (h.length() == 0) break; }
+    return true;
+  }
+  String readLine(unsigned long ms) {
+    String l; unsigned long t = millis();
+    while (millis() - t < ms) { while (c->available()) { char ch = c->read(); if (ch == '\n') { l.trim(); return l; } l += ch; } delay(5); }
+    l.trim(); return l;
+  }
+  bool send(const String& txt) {
+    size_t n = txt.length(); uint8_t h[8]; int hl = 0;
+    h[hl++] = 0x81;
+    if (n < 126) h[hl++] = 0x80 | n; else { h[hl++] = 0x80 | 126; h[hl++] = n >> 8; h[hl++] = n & 0xFF; }
+    uint8_t m[4]; for (int i = 0; i < 4; i++) m[i] = esp_random() & 0xFF;
+    c->write(h, hl); c->write(m, 4);
+    uint8_t buf[64]; size_t o = 0;
+    while (o < n) { size_t k = min((size_t)64, n - o); for (size_t i = 0; i < k; i++) buf[i] = txt[o + i] ^ m[(o + i) & 3]; c->write(buf, k); o += k; }
+    return true;
+  }
+  // Waits for one text frame (skips pings); "" on timeout.
+  String recv(unsigned long ms) {
+    unsigned long t = millis();
+    auto rb = [&](uint8_t& b) { while (!c->available()) { if (millis() - t > ms || !c->connected()) return false; delay(5); } b = c->read(); return true; };
+    while (millis() - t < ms) {
+      uint8_t b0, b1; if (!rb(b0) || !rb(b1)) return "";
+      size_t n = b1 & 0x7F;
+      if (n == 126) { uint8_t a, b; if (!rb(a) || !rb(b)) return ""; n = a << 8 | b; }
+      else if (n == 127) return "";
+      String p; p.reserve(n < 2048 ? n : 2048);
+      for (size_t i = 0; i < n; i++) { uint8_t x; if (!rb(x)) return ""; if (p.length() < 2048) p += (char)x; }
+      if ((b0 & 0x0F) == 1) return p;
+    }
+    return "";
+  }
+  void close() { if (c) c->stop(); }
+};
+
+String tvPrefKey() { int d = rokuIp.lastIndexOf('.'); return "tk" + tvBrand.substring(0, 1) + (d >= 0 ? rokuIp.substring(d + 1) : String("")); }
+
+// Samsung: wss://ip:8002 (2018+), falls back to ws://ip:8001 (2016-2017, no token).
+bool samsungSend(const char* key, bool pairing) {
+  if (rokuIp.length() == 0) return false;
+  if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() && tvPairState == "none") tvPairState = "paired"; }
+  String name = b64((const uint8_t*)"Game DJ", 7);
+  MiniWs ws; bool secure = true;
+  String path = "/api/v2/channels/samsung.remote.control?name=" + name + (tvKey.length() ? "&token=" + tvKey : String(""));
+  if (!ws.open(rokuIp, 8002, true, path)) { secure = false; if (!ws.open(rokuIp, 8001, false, "/api/v2/channels/samsung.remote.control?name=" + name)) { rokuLastStatus = -1; return false; } }
+  String ev = ws.recv(pairing ? 30000 : 6000);   // first time: the TV shows Allow / Deny
+  if (ev.indexOf("ms.channel.connect") < 0) { ws.close(); rokuLastStatus = ev.indexOf("unauthorized") >= 0 ? 403 : -2; return false; }
+  String tok = jsonString(ev, "token");
+  if (tok.length() && tok != tvKey) { tvKey = tok; prefs.putString(tvPrefKey().c_str(), tvKey); }
+  bool ok = true;
+  if (key) ok = ws.send(String("{\"method\":\"ms.remote.control\",\"params\":{\"Cmd\":\"Click\",\"DataOfCmd\":\"") + key +
+                        "\",\"Option\":\"false\",\"TypeOfRemote\":\"SendRemoteKey\"}}");
+  delay(150); ws.close();
+  rokuLastStatus = ok ? 200 : -3;
+  return ok;
+}
+
+// LG webOS: ws://ip:3000, newer sets need wss://ip:3001. First connect shows an Accept prompt.
+bool lgSend(int mute /* -1 = pair only, 0/1 = setMute */, bool pairing) {
+  if (rokuIp.length() == 0) return false;
+  if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() && tvPairState == "none") tvPairState = "paired"; }
+  MiniWs ws;
+  if (!ws.open(rokuIp, 3001, true, "/") && !ws.open(rokuIp, 3000, false, "/")) { rokuLastStatus = -1; return false; }
+  String reg = String("{\"type\":\"register\",\"id\":\"reg0\",\"payload\":{\"forcePairing\":false,\"pairingType\":\"PROMPT\",") +
+    (tvKey.length() ? "\"client-key\":\"" + tvKey + "\"," : String("")) +
+    "\"manifest\":{\"manifestVersion\":1,\"appVersion\":\"1.0\",\"permissions\":[\"CONTROL_AUDIO\",\"READ_INSTALLED_APPS\"]}}}";
+  ws.send(reg);
+  unsigned long t = millis(); bool registered = false;
+  while (millis() - t < (pairing ? 30000UL : 6000UL)) {
+    String m = ws.recv(pairing ? 30000 : 6000);
+    if (m.length() == 0) break;
+    if (m.indexOf("\"registered\"") >= 0) { registered = true; String k = jsonString(m, "client-key");
+      if (k.length() && k != tvKey) { tvKey = k; prefs.putString(tvPrefKey().c_str(), tvKey); } break; }
+    if (m.indexOf("\"error\"") >= 0) { rokuLastStatus = 403; ws.close(); return false; }
+  }
+  if (!registered) { ws.close(); rokuLastStatus = -2; return false; }
+  bool ok = true;
+  if (mute >= 0) {
+    ws.send(String("{\"type\":\"request\",\"id\":\"m1\",\"uri\":\"ssap://audio/setMute\",\"payload\":{\"mute\":") + (mute ? "true" : "false") + "}}");
+    String r = ws.recv(3000);
+    ok = r.indexOf("\"returnValue\":true") >= 0 || r.indexOf("\"response\"") >= 0;
+  }
+  ws.close();
+  rokuLastStatus = ok ? 200 : -3;
+  return ok;
+}
+
+// One place that mutes or unmutes whatever TV brand the owner picked. Returns true when the TV said OK.
+bool tvSetMute(bool want) {
+  bool ok;
+  if (tvBrand == "samsung") ok = samsungSend("KEY_MUTE", false);          // toggle, like Roku
+  else if (tvBrand == "lg") ok = lgSend(want ? 1 : 0, false);           // explicit on/off
+  else return rokuKey("VolumeMute");                                     // Roku counts its own results
+  if (ok) rokuKeyOk++; else {
+    rokuKeyFail++;
+    static unsigned long lastErr = 0;
+    if (millis() - lastErr > 30000) { lastErr = millis();
+      remoteLog(tvBrand + " mute failed at " + rokuIp + ": status " + String(rokuLastStatus) +
+                (rokuLastStatus == 403 ? " (TV refused: approve Game DJ on the TV, or re-pair in the app)" : " (TV off, wrong address, or not paired)")); }
+  }
+  return ok;
+}
+
+void tvPair() {
+  if (tvBrand != "samsung" && tvBrand != "lg") return;
+  tvPairState = "waiting";
+  remoteLog("pairing with " + tvBrand + " tv at " + rokuIp + ": accept Game DJ on the TV screen");
+  bool ok = tvBrand == "samsung" ? samsungSend(nullptr, true) : lgSend(-1, true);
+  tvPairState = ok && tvKey.length() ? "paired" : (ok && tvBrand == "samsung" ? "paired" : "failed");
+  remoteLog("tv pairing " + tvPairState);
+}
+
+// Finds Samsung and LG TVs (SSDP) so the app can pre-fill the brand for the owner to confirm.
+void findOtherTvs() {
+  WiFiUDP udp; if (!udp.begin(1902)) return;
+  const char* sts[2] = { "urn:samsung.com:device:RemoteControlReceiver:1", "urn:lge-com:service:webos-second-screen:1" };
+  const char* brands[2] = { "samsung", "lg" };
+  String found = ""; int count = 0;
+  for (int b = 0; b < 2; b++) {
+    String req = String("M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: \"ssdp:discover\"\r\nST: ") + sts[b] + "\r\nMX: 2\r\n\r\n";
+    udp.beginPacket(IPAddress(239,255,255,250), 1900); udp.write((const uint8_t*)req.c_str(), req.length()); udp.endPacket();
+    unsigned long start = millis();
+    while (millis() - start < 2500) {
+      int n = udp.parsePacket();
+      if (n > 0) {
+        char buf[512]; int len = udp.read(buf, sizeof(buf) - 1); buf[len > 0 ? len : 0] = 0;
+        String ip = udp.remoteIP().toString();
+        String tag = String(brands[b]) + "|" + ip;
+        if (found.indexOf(tag) < 0 && count < 8) { if (found.length()) found += ";"; found += tag + "|" + (b == 0 ? "Samsung TV" : "LG TV"); count++; }
+      }
+      delay(20);
+    }
+  }
+  udp.stop();
+  tvList = found;
+  if (count) remoteLog("other tvs found: " + tvList);
+}
+
+void applyTvBrand(const String& resp) {
+  String b = jsonString(resp, "tv_brand");
+  if (b.length() && b != tvBrand && (b == "roku" || b == "samsung" || b == "lg")) {
+    tvBrand = b; prefs.putString("tvbrand", tvBrand);
+    tvKey = prefs.getString(tvPrefKey().c_str(), "");
+    tvPairState = tvKey.length() ? "paired" : "none";
+    remoteLog("tv brand set from app: " + tvBrand);
+  }
+  int k = resp.indexOf("\"tv_pair\"");
+  if (k >= 0) { int t = resp.indexOf("true", k); if (t >= 0 && t < k + 14 && tvPairState != "paired" && audioSource == AUDIO_TV) tvPair(); }
+}
+
 void applyCameraFlip(const String& resp) {
   int k = resp.indexOf("\"camera_flip\"");
   if (k < 0) return;   // older app replies carry no setting: leave as is
@@ -825,11 +1007,11 @@ void applyCameraFlip(const String& resp) {
 }
 void applyTvMute(const String& resp) {
   String manual = jsonString(resp, "roku_ip");   // owner typed the TV's address in the app
-  if (manual.length() >= 7 && manual.length() <= 15 && manual != rokuIp) { rokuIp = manual; remoteLog("roku tv address set from app: " + rokuIp); }
+  if (manual.length() >= 7 && manual.length() <= 15 && manual != rokuIp) { rokuIp = manual; tvKey = prefs.getString(tvPrefKey().c_str(), ""); remoteLog("tv address set from app: " + rokuIp); }
   int k = resp.indexOf("\"tv_mute\"");
   if (k < 0) return;
   bool want = resp.indexOf("true", k) >= 0 && resp.indexOf("true", k) < k + 16;
-  if (want != rokuMuted) { if (rokuKey("VolumeMute")) rokuMuted = want; }   // belief only changes when the TV said OK; otherwise retry on the next check
+  if (want != rokuMuted) { if (tvSetMute(want)) rokuMuted = want; }   // belief only changes when the TV said OK; otherwise retry on the next check
 }
 
 // ========================= SNAPSHOTS =================================
@@ -842,7 +1024,7 @@ void handleFailure() {
   if (consecutiveFailures >= MAX_FAILURES_BEFORE_TV || tooLong) {
     ledMode = LED_ERROR;
     setAudio(AUDIO_TV);  // safe default: never leave the game muted
-    if (rokuMuted) { if (rokuKey("VolumeMute")) rokuMuted = false; }   // wireless mode: unmute the TV too
+    if (rokuMuted) { if (tvSetMute(false)) rokuMuted = false; }   // wireless mode: unmute the TV too
   }
 }
 
@@ -895,6 +1077,9 @@ void sendSnapshot() {
   snapHttp.addHeader("X-Roku-Key-Status", String(rokuLastStatus));
   if (rokuIp.length()) snapHttp.addHeader("X-Roku-Ip", rokuIp);
   if (rokuList.length()) snapHttp.addHeader("X-Roku-List", rokuList.substring(0, 700));
+  if (tvList.length()) snapHttp.addHeader("X-Tv-List", tvList.substring(0, 400));
+  snapHttp.addHeader("X-Tv-Brand", tvBrand);
+  snapHttp.addHeader("X-Tv-Pair", tvPairState);
 
   lastFrameLen = fb->len;
   status = snapHttp.POST(fb->buf, fb->len);
@@ -912,6 +1097,7 @@ void sendSnapshot() {
     String action = jsonString(resp, "action");   // expects {"action":"music"} or {"action":"tv"}
     action.toLowerCase();
     applyCameraFlip(resp);
+    applyTvBrand(resp);
     applyTvMute(resp);
     if (action == "music") setAudio(AUDIO_MUSIC);
     else if (action == "tv") setAudio(AUDIO_TV);
@@ -1034,7 +1220,9 @@ void setup() {
 
   ledMode = LED_OK;
   printStatus();
+  tvBrand = prefs.getString("tvbrand", "roku");
   findRoku();
+  findOtherTvs();
   remoteLog(String("boot ok on ") + BOARD_NAME + ", Wi-Fi " + WiFi.SSID() + " " + String(WiFi.RSSI()) + " dBm, reset reason " + resetReasonText + ", tx power " + String((int)gTxPower / 4.0, 1) + " dBm");
 
   remoteLog(relayPolarityInfo);
@@ -1104,7 +1292,7 @@ void loop() {
   // Every 10 minutes, only during game audio with the TV unmuted (the scan takes about 6 s):
   // picks up TVs that were off or added after boot, and keeps the app's TV list fresh.
   { static unsigned long lastScan = millis();
-    if (millis() - lastScan >= 600000UL && audioSource == AUDIO_TV && !rokuMuted) { lastScan = millis(); findRoku(); } }
+    if (millis() - lastScan >= 600000UL && audioSource == AUDIO_TV && !rokuMuted) { lastScan = millis(); findRoku(); if (tvBrand != "roku") findOtherTvs(); } }
 
   roamCheck();
 
