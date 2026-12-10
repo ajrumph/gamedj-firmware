@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://mygamedj.com/functions/analyzeFrame";
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.9.0";
+const char* FIRMWARE_VERSION = "1.9.1";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -466,11 +466,14 @@ bool joinKnownNetworks(unsigned long timeoutMs) {
 // ~2 s), look for a remembered network at least 10 dB stronger and move to it.
 void roamCheck() {
   static unsigned long lastCheck = millis();
-  if (millis() - lastCheck < 60000UL) return;
+  int cur = WiFi.RSSI();
+  bool weak = cur <= -72;
+  // Weak signal: look every minute for a network 10 dB better. Decent signal: every 5 minutes for one
+  // 12 dB better (an extender can show a fair signal but a slow link back to the router).
+  if (millis() - lastCheck < (weak ? 60000UL : 300000UL)) return;
   lastCheck = millis();
   if (audioSource != AUDIO_TV || WiFi.status() != WL_CONNECTED) return;
-  int cur = WiFi.RSSI();
-  if (cur > -72) return;
+  int margin = weak ? 10 : 12;
   int saved = 0; for (int i = 0; i < MAX_NETS; i++) if (netSsid(i).length()) saved++;
   if (saved < 2) return;   // nothing else to move to
   int n = WiFi.scanNetworks(false, false, false, 300);
@@ -480,14 +483,14 @@ void roamCheck() {
     for (int j = 0; j < MAX_NETS; j++) if (name.length() && name == netSsid(j) && WiFi.RSSI(i) > best) { best = WiFi.RSSI(i); bestSsid = name; }
   }
   WiFi.scanDelete();
-  if (bestSsid.length() && best >= cur + 10) {
+  if (bestSsid.length() && bestSsid != WiFi.SSID() && best >= cur + margin) {
     remoteLog("wifi roam: " + WiFi.SSID() + " " + String(cur) + " dBm -> " + bestSsid + " " + String(best) + " dBm");
     WiFi.disconnect();
     delay(200);
     if (!joinKnownNetworks(15000)) WiFi.begin();
   } else {
     static unsigned long lastNote = 0;
-    if (millis() - lastNote > 600000UL) { lastNote = millis(); remoteLog("weak wifi " + String(cur) + " dBm on " + WiFi.SSID() + ", no stronger remembered network (" + String(saved) + " saved)"); }
+    if (weak && millis() - lastNote > 600000UL) { lastNote = millis(); remoteLog("weak wifi " + String(cur) + " dBm on " + WiFi.SSID() + ", no stronger remembered network (" + String(saved) + " saved)"); }
   }
 }
 
@@ -558,7 +561,9 @@ bool isNewer(const String& a, const String& b) {
 
 // Checks the manifest; if a newer version exists, installs it and reboots.
 // Only call while on TV audio. Returns quietly on any problem.
+bool updateRetrySoon = false;   // a failed check or download retries in 15 minutes, not 6 hours
 void checkForUpdate() {
+  updateRetrySoon = false;
   String manifestUrl = String(MANIFEST_BASE) + BOARD_FOLDER + "/manifest.json";
   Serial.printf("Checking for update: %s\n", manifestUrl.c_str());
 
@@ -573,7 +578,8 @@ void checkForUpdate() {
   http.end();
   if (status != 200) {
     Serial.printf("Update check failed: HTTP %d\n", status);
-    if (status != 404) remoteLog("update check failed: HTTP " + String(status));
+    remoteLog("update check failed: HTTP " + String(status));
+    updateRetrySoon = true;
     return;
   }
 
@@ -582,6 +588,7 @@ void checkForUpdate() {
   if (latest.length() == 0 || binUrl.length() == 0) return;
   if (!isNewer(latest, FIRMWARE_VERSION)) {
     Serial.printf("Firmware up to date (%s)\n", FIRMWARE_VERSION);
+    remoteLog(String("firmware up to date (") + FIRMWARE_VERSION + ")");
     return;
   }
 
@@ -600,6 +607,7 @@ void checkForUpdate() {
   Serial.printf("Update failed (%d): %s\n", httpUpdate.getLastError(),
                 httpUpdate.getLastErrorString().c_str());
   remoteLog("update failed: " + httpUpdate.getLastErrorString());
+  updateRetrySoon = true;
   ledMode = LED_OK;
 }
 
@@ -994,6 +1002,72 @@ void applyTvBrand(const String& resp) {
   if (k >= 0) { int t = resp.indexOf("true", k); if (t >= 0 && t < k + 14 && tvPairState != "paired" && audioSource == AUDIO_TV) tvPair(); }
 }
 
+
+// ---- Wi-Fi changes from the app (1.9.1) --------------------------------
+// The check reply can carry "wifi_action" (scan | join | setup) with "wifi_action_id" and, for join,
+// "wifi_ssid". The unit does each id once and reports it in X-Wifi-Action-Done so the app can clear it.
+String wifiScanList = "";      // "ssid|rssi|saved;..." strongest first
+String wifiActionDone = "";
+String savedNetworkList() {
+  String o; for (int i = 0; i < MAX_NETS; i++) { String ss = netSsid(i); if (ss.length()) { if (o.length()) o += ";"; o += ss; } }
+  return o;
+}
+bool isSavedNetwork(const String& ssid) { for (int i = 0; i < MAX_NETS; i++) if (netSsid(i) == ssid) return true; return false; }
+void wifiScanNow() {
+  int n = WiFi.scanNetworks(false, false, false, 300);
+  String out = ""; String seen = ";"; int count = 0;
+  for (int pass = 0; pass < n && count < 10; pass++) {     // simple pick-the-strongest loop
+    int bi = -1, br = -127;
+    for (int i = 0; i < n; i++) { String nm = WiFi.SSID(i); if (nm.length() == 0 || seen.indexOf(";" + nm + ";") >= 0) continue; if (WiFi.RSSI(i) > br) { br = WiFi.RSSI(i); bi = i; } }
+    if (bi < 0) break;
+    String nm = WiFi.SSID(bi); nm.replace("|", " "); nm.replace(";", " ");
+    seen += WiFi.SSID(bi) + ";";
+    if (out.length()) out += ";";
+    out += nm + "|" + String(br) + "|" + (isSavedNetwork(WiFi.SSID(bi)) ? "1" : "0");
+    count++;
+  }
+  WiFi.scanDelete();
+  wifiScanList = out;
+  remoteLog("wifi scan for app: " + wifiScanList.substring(0, 200));
+}
+void wifiJoinSaved(const String& ssid) {
+  String pass = ""; bool found = false;
+  for (int i = 0; i < MAX_NETS; i++) if (netSsid(i) == ssid) { pass = netPass(i); found = true; }
+  if (!found) { remoteLog("wifi join from app: " + ssid + " is not remembered, use Add a network"); return; }
+  String before = WiFi.SSID();
+  setAudio(AUDIO_TV);
+  snapHttp.end(); tlsClient.stop();
+  WiFi.disconnect(); delay(200);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  unsigned long t = millis(); while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) delay(250);
+  if (WiFi.status() == WL_CONNECTED) { saveNetwork(ssid, pass); remoteLog("wifi switched from app: " + before + " -> " + ssid + " " + String(WiFi.RSSI()) + " dBm"); }
+  else { remoteLog("wifi join from app failed: " + ssid + ", going back"); if (!joinKnownNetworks(15000)) { WiFi.begin(); t = millis(); while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) delay(250); } }
+}
+void wifiOpenSetup() {
+  remoteLog("opening setup network " + apName + " for 3 minutes (asked from the app)");
+  setAudio(AUDIO_TV);
+  if (rokuMuted) { if (tvSetMute(false)) rokuMuted = false; }
+  snapHttp.end(); tlsClient.stop();
+  WiFi.mode(WIFI_AP_STA); lowerTxPower(); delay(200);
+  wm.setConfigPortalTimeout(180);
+  ledMode = LED_SETUP;
+  bool ok = wm.startConfigPortal(apName.c_str());
+  if (ok && WiFi.status() == WL_CONNECTED) { saveNetwork(WiFi.SSID(), WiFi.psk()); }
+  else if (!joinKnownNetworks(20000)) { WiFi.begin(); unsigned long t = millis(); while (WiFi.status() != WL_CONNECTED && millis() - t < 20000) delay(250); }
+  WiFi.mode(WIFI_STA);
+  ledMode = LED_OK;
+  remoteLog("setup network closed, on " + WiFi.SSID() + " " + String(WiFi.RSSI()) + " dBm");
+}
+void applyWifiAction(const String& resp) {
+  String act = jsonString(resp, "wifi_action");
+  String id = jsonString(resp, "wifi_action_id");
+  if (act.length() == 0 || id.length() == 0 || id == wifiActionDone) return;
+  wifiActionDone = id;
+  if (act == "scan") wifiScanNow();
+  else if (act == "join") wifiJoinSaved(jsonString(resp, "wifi_ssid"));
+  else if (act == "setup") wifiOpenSetup();
+}
+
 void applyCameraFlip(const String& resp) {
   int k = resp.indexOf("\"camera_flip\"");
   if (k < 0) return;   // older app replies carry no setting: leave as is
@@ -1080,6 +1154,9 @@ void sendSnapshot() {
   if (tvList.length()) snapHttp.addHeader("X-Tv-List", tvList.substring(0, 400));
   snapHttp.addHeader("X-Tv-Brand", tvBrand);
   snapHttp.addHeader("X-Tv-Pair", tvPairState);
+  snapHttp.addHeader("X-Wifi-Saved", savedNetworkList().substring(0, 200));
+  if (wifiScanList.length()) snapHttp.addHeader("X-Wifi-Scan", wifiScanList.substring(0, 500));
+  if (wifiActionDone.length()) snapHttp.addHeader("X-Wifi-Action-Done", wifiActionDone);
 
   lastFrameLen = fb->len;
   status = snapHttp.POST(fb->buf, fb->len);
@@ -1099,6 +1176,7 @@ void sendSnapshot() {
     applyCameraFlip(resp);
     applyTvBrand(resp);
     applyTvMute(resp);
+    applyWifiAction(resp);
     if (action == "music") setAudio(AUDIO_MUSIC);
     else if (action == "tv") setAudio(AUDIO_TV);
     else if (action != "hold") {
@@ -1284,7 +1362,7 @@ void loop() {
     if (millis() - lastPs > 10000) { lastPs = millis(); WiFi.setSleep(false); } }
 
   // Every 6 hours, but only during game audio (never mid-commercial).
-  if (millis() - lastUpdateCheck >= UPDATE_CHECK_MS && audioSource == AUDIO_TV) {
+  if (millis() - lastUpdateCheck >= (updateRetrySoon ? 900000UL : UPDATE_CHECK_MS) && audioSource == AUDIO_TV) {
     lastUpdateCheck = millis();
     checkForUpdate();
   }
