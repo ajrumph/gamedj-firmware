@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://mygamedj.com/functions/analyzeFrame";
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.9.2";
+const char* FIRMWARE_VERSION = "1.10.0";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -888,7 +888,7 @@ struct MiniWs {
   void close() { if (c) c->stop(); }
 };
 
-String tvPrefKey() { int d = rokuIp.lastIndexOf('.'); return "tk" + tvBrand.substring(0, 1) + (d >= 0 ? rokuIp.substring(d + 1) : String("")); }
+String tvPrefKey() { int d = rokuIp.lastIndexOf('.'); return "tk" + tvBrand.substring(0, 2) + (d >= 0 ? rokuIp.substring(d + 1) : String("")); }
 
 // Samsung: wss://ip:8002 (2018+), falls back to ws://ip:8001 (2016-2017, no token).
 bool samsungSend(const char* key, bool pairing) {
@@ -940,11 +940,71 @@ bool lgSend(int mute /* -1 = pair only, 0/1 = setMute */, bool pairing) {
   return ok;
 }
 
+
+// Vizio SmartCast (2016+): HTTPS REST on 7345 (older sets 9000). One-time pairing: the TV shows a
+// 4-digit PIN, the owner types it in the app ("tv_pin"), the unit keeps the AUTH token. Explicit mute on/off.
+long vizioReqToken = -1; int vizioPort = 7345;
+int vizioPut(const String& path, const String& body, String& out, bool auth) {
+  int ports[2] = { vizioPort, vizioPort == 7345 ? 9000 : 7345 };
+  int st = -1;
+  for (int i = 0; i < 2; i++) {
+    WiFiClientSecure c; c.setInsecure(); c.setTimeout(5);
+    HTTPClient h; h.setTimeout(5000);
+    if (!h.begin(c, "https://" + rokuIp + ":" + String(ports[i]) + path)) continue;
+    h.addHeader("Content-Type", "application/json");
+    if (auth && tvKey.length()) h.addHeader("AUTH", tvKey);
+    st = h.PUT(body);
+    out = st > 0 ? h.getString() : "";
+    h.end();
+    if (st > 0) { vizioPort = ports[i]; break; }
+  }
+  return st;
+}
+String vizioId() { return "gamedj-" + deviceId; }
+bool vizioStartPair() {
+  String out; int st = vizioPut("/pairing/start", "{\"DEVICE_ID\":\"" + vizioId() + "\",\"DEVICE_NAME\":\"Game DJ\"}", out, false);
+  vizioReqToken = jsonNumber(out, "PAIRING_REQ_TOKEN");
+  rokuLastStatus = st;
+  return st == 200 && vizioReqToken >= 0;
+}
+bool vizioFinishPair(const String& pin) {
+  if (vizioReqToken < 0) return false;
+  String out; int st = vizioPut("/pairing/pair", "{\"DEVICE_ID\":\"" + vizioId() + "\",\"CHALLENGE_TYPE\":1,\"RESPONSE_VALUE\":\"" + pin + "\",\"PAIRING_REQ_TOKEN\":" + String(vizioReqToken) + "}", out, false);
+  String tok = jsonString(out, "AUTH_TOKEN");
+  rokuLastStatus = st;
+  if (st == 200 && tok.length()) { tvKey = tok; prefs.putString(tvPrefKey().c_str(), tvKey); return true; }
+  return false;
+}
+bool vizioMute(bool on) {
+  if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() == 0) { rokuLastStatus = 403; return false; } }
+  String out; int st = vizioPut("/key_command/", String("{\"KEYLIST\":[{\"CODESET\":5,\"CODE\":") + (on ? "3" : "2") + ",\"ACTION\":\"KEYPRESS\"}]}", out, true);
+  bool ok = st == 200 && out.indexOf("SUCCESS") >= 0;
+  rokuLastStatus = ok ? 200 : (out.indexOf("BLOCKED") >= 0 || out.indexOf("UNAUTHORIZED") >= 0 ? 403 : st);
+  return ok;
+}
+
+// Sony Bravia: IP control over HTTP with a pre-shared key the owner sets on the TV and types in the app
+// ("tv_psk"). Explicit mute on/off.
+bool sonyMute(bool on) {
+  if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() == 0) { rokuLastStatus = 403; return false; } }
+  WiFiClient c; HTTPClient h; h.setTimeout(3000);
+  if (!h.begin(c, "http://" + rokuIp + "/sony/audio")) { rokuLastStatus = -1; return false; }
+  h.addHeader("Content-Type", "application/json");
+  h.addHeader("X-Auth-PSK", tvKey);
+  int st = h.POST(String("{\"method\":\"setAudioMute\",\"id\":601,\"params\":[{\"status\":") + (on ? "true" : "false") + "}],\"version\":\"1.0\"}");
+  String out = st > 0 ? h.getString() : ""; h.end();
+  bool ok = st == 200 && out.indexOf("\"result\"") >= 0;
+  rokuLastStatus = ok ? 200 : (st == 403 || out.indexOf("403") >= 0 ? 403 : st);
+  return ok;
+}
+
 // One place that mutes or unmutes whatever TV brand the owner picked. Returns true when the TV said OK.
 bool tvSetMute(bool want) {
   bool ok;
   if (tvBrand == "samsung") ok = samsungSend("KEY_MUTE", false);          // toggle, like Roku
   else if (tvBrand == "lg") ok = lgSend(want ? 1 : 0, false);           // explicit on/off
+  else if (tvBrand == "vizio") ok = vizioMute(want);                     // explicit on/off
+  else if (tvBrand == "sony") ok = sonyMute(want);                       // explicit on/off
   else return rokuKey("VolumeMute");                                     // Roku counts its own results
   if (ok) rokuKeyOk++; else {
     rokuKeyFail++;
@@ -957,6 +1017,11 @@ bool tvSetMute(bool want) {
 }
 
 void tvPair() {
+  if (tvBrand == "vizio") {   // step 1: TV shows a PIN; step 2 happens when the app sends tv_pin
+    tvPairState = vizioStartPair() ? "pin_needed" : "failed";
+    remoteLog("vizio pairing at " + rokuIp + ": " + (tvPairState == "pin_needed" ? String("enter the PIN shown on the TV in the app") : "could not start (status " + String(rokuLastStatus) + ")"));
+    return;
+  }
   if (tvBrand != "samsung" && tvBrand != "lg") return;
   tvPairState = "waiting";
   remoteLog("pairing with " + tvBrand + " tv at " + rokuIp + ": accept Game DJ on the TV screen");
@@ -968,20 +1033,22 @@ void tvPair() {
 // Finds Samsung and LG TVs (SSDP) so the app can pre-fill the brand for the owner to confirm.
 void findOtherTvs() {
   WiFiUDP udp; if (!udp.begin(1902)) return;
-  const char* sts[2] = { "urn:samsung.com:device:RemoteControlReceiver:1", "urn:lge-com:service:webos-second-screen:1" };
-  const char* brands[2] = { "samsung", "lg" };
+  const char* sts[4] = { "urn:samsung.com:device:RemoteControlReceiver:1", "urn:lge-com:service:webos-second-screen:1",
+                          "urn:schemas-kinoma-com:device:shell:1", "urn:schemas-sony-com:service:ScalarWebAPI:1" };
+  const char* brands[4] = { "samsung", "lg", "vizio", "sony" };
+  const char* labels[4] = { "Samsung TV", "LG TV", "Vizio TV", "Sony TV" };
   String found = ""; int count = 0;
-  for (int b = 0; b < 2; b++) {
+  for (int b = 0; b < 4; b++) {
     String req = String("M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMan: \"ssdp:discover\"\r\nST: ") + sts[b] + "\r\nMX: 2\r\n\r\n";
     udp.beginPacket(IPAddress(239,255,255,250), 1900); udp.write((const uint8_t*)req.c_str(), req.length()); udp.endPacket();
     unsigned long start = millis();
-    while (millis() - start < 2500) {
+    while (millis() - start < 1500) {
       int n = udp.parsePacket();
       if (n > 0) {
         char buf[512]; int len = udp.read(buf, sizeof(buf) - 1); buf[len > 0 ? len : 0] = 0;
         String ip = udp.remoteIP().toString();
         String tag = String(brands[b]) + "|" + ip;
-        if (found.indexOf(tag) < 0 && count < 8) { if (found.length()) found += ";"; found += tag + "|" + (b == 0 ? "Samsung TV" : "LG TV"); count++; }
+        if (found.indexOf(tag) < 0 && count < 8) { if (found.length()) found += ";"; found += tag + "|" + labels[b]; count++; }
       }
       delay(20);
     }
@@ -993,14 +1060,25 @@ void findOtherTvs() {
 
 void applyTvBrand(const String& resp) {
   String b = jsonString(resp, "tv_brand");
-  if (b.length() && b != tvBrand && (b == "roku" || b == "samsung" || b == "lg")) {
+  if (b.length() && b != tvBrand && (b == "roku" || b == "samsung" || b == "lg" || b == "vizio" || b == "sony")) {
     tvBrand = b; prefs.putString("tvbrand", tvBrand);
     tvKey = prefs.getString(tvPrefKey().c_str(), "");
     tvPairState = tvKey.length() ? "paired" : "none";
     remoteLog("tv brand set from app: " + tvBrand);
   }
   int k = resp.indexOf("\"tv_pair\"");
-  if (k >= 0) { int t = resp.indexOf("true", k); if (t >= 0 && t < k + 14 && tvPairState != "paired" && audioSource == AUDIO_TV) tvPair(); }
+  if (k >= 0) { int t = resp.indexOf("true", k); if (t >= 0 && t < k + 14 && tvPairState != "paired" && tvPairState != "pin_needed" && audioSource == AUDIO_TV) tvPair(); }
+  String pin = jsonString(resp, "tv_pin");      // Vizio: PIN the owner read off the TV
+  if (tvBrand == "vizio" && tvPairState == "pin_needed" && pin.length() >= 4 && pin.length() <= 6) {
+    tvPairState = vizioFinishPair(pin) ? "paired" : "failed";
+    remoteLog("vizio pairing " + tvPairState);
+  }
+  String psk = jsonString(resp, "tv_psk");      // Sony: pre-shared key the owner set on the TV
+  if (tvBrand == "sony" && psk.length() >= 1 && psk.length() <= 32 && psk != tvKey) {
+    tvKey = psk; prefs.putString(tvPrefKey().c_str(), tvKey);
+    tvPairState = "paired";
+    remoteLog("sony key saved for " + rokuIp);
+  }
 }
 
 
