@@ -65,7 +65,7 @@ const char* SNAPSHOT_URL = "https://mygamedj.com/functions/analyzeFrame";
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.9.1";
+const char* FIRMWARE_VERSION = "1.9.2";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -139,6 +139,7 @@ String deviceToken;   // issued by Base44 when the unit registers
 WiFiClientSecure tlsClient;
 HTTPClient snapHttp;
 int consecutiveFailures = 0;
+int failsSinceGood = 0;          // failed uploads since the last good answer (successes reset it)
 
 // ============================ LED ====================================
 void ledSet(bool on) { digitalWrite(STATUS_LED, on ? LED_ON_LEVEL : LED_OFF_LEVEL); }
@@ -639,7 +640,7 @@ bool initCamera() {
   config.xclk_freq_hz = 10000000;   // 10 MHz camera clock: less radio noise next to the Wi-Fi antenna
   config.pixel_format = PIXFORMAT_JPEG;
   config.frame_size   = FRAMESIZE_VGA;   // 640x480 is plenty for game-vs-commercial
-  config.jpeg_quality = 14;          // slightly smaller uploads, same 640x480 picture
+  config.jpeg_quality = 18;          // smaller uploads (about a third less data), same 640x480 picture
   config.fb_count     = 2;
   config.fb_location  = CAMERA_FB_IN_PSRAM;
   config.grab_mode    = CAMERA_GRAB_LATEST; // always send the newest frame
@@ -1196,6 +1197,7 @@ void sendSnapshot() {
       snapshotIntervalMs = 3000;
     }
     consecutiveFailures = 0;
+    failsSinceGood = 0;
     lastGoodCheckMs = millis();
     uploadsOk++;
     ledMode = LED_OK;
@@ -1212,8 +1214,10 @@ void sendSnapshot() {
     remoteLog("snapshot failed: HTTP " + String(status) + ", heap " + String(ESP.getFreeHeap()) + " max block " + String(ESP.getMaxAllocHeap()) + ", rssi " + String(WiFi.RSSI()) + ", fails " + String(consecutiveFailures + 1));
   }
   // Self-heal: a connection that keeps failing while Wi-Fi looks fine gets a clean restart.
-  if (status <= 0 && consecutiveFailures + 1 >= 10 && millis() > 90000UL) {
-    remoteLog("10 failed checks in a row, restarting");
+  failsSinceGood++;
+  bool stuck = millis() - lastGoodCheckMs > 180000UL && failsSinceGood >= 5;   // 3 minutes without a good answer
+  if (status <= 0 && (consecutiveFailures + 1 >= 10 || stuck) && millis() > 90000UL) {
+    remoteLog(stuck ? "no good check for 3 minutes (" + String(failsSinceGood) + " failed uploads), restarting" : String("10 failed checks in a row, restarting"));
     delay(300);
     ESP.restart();
   }
