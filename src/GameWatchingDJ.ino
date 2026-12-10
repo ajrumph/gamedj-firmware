@@ -54,6 +54,10 @@
 #include "soc/rtc_cntl_reg.h"
 #include <WiFiServer.h>
 #include <WiFiUdp.h>
+#include "mdns.h"
+#include "mbedtls/pk.h"
+#include "mbedtls/rsa.h"
+#include "esp_random.h"
 void remoteLog(const String& msg);
 void checkForUpdate();
 
@@ -65,7 +69,7 @@ const char* SNAPSHOT_URL = "https://mygamedj.com/functions/analyzeFrame";
 // cycles relay pins 13, 14, 15 and 2 together (2 s on, 2 s off) and logs readbacks.
 // A normal power cycle re-checks for updates first, so it can be replaced by a normal release.
 #define PIN_TEST 0
-const char* FIRMWARE_VERSION = "1.10.0";
+const char* FIRMWARE_VERSION = "1.11.0";
 
 // Over-the-air updates. Each board reads <MANIFEST_BASE><board folder>/manifest.json:
 //   {"version":"1.3.1","url":"https://.../GameWatchingDJ-1.3.1.bin"}
@@ -747,6 +751,34 @@ String rokuIp = "";
 unsigned long rokuKeyOk = 0, rokuKeyFail = 0; int rokuLastStatus = 0;   // Roku key results, reported to the app
 bool rokuMuted = false;          // our belief; Roku's mute is a toggle with no read-back
 String rokuList = "";            // "ip|name;ip|name" for the app's "Which TV is this?" picker
+
+// ---- TV event log (1.11.0): every TV action for every brand, reported to the app ----------
+// Each event: "seq|brand|action|ok|status|ms|detail". Sent in X-Tv-Events on the next check and
+// cleared once the server answers 200. Actions: discover, pair, pair_pin, key_saved, keygen, mute, unmute.
+// Status: HTTP code from the TV, or -1 could not connect, -2 no answer / not approved in time,
+// -3 TV answered but the command was not accepted, -4 no TV address chosen.
+String tvEvents = ""; int tvEventCount = 0; uint16_t tvEventSeq = 0;
+String tvLastDetail = "";        // brand-specific reason set by the last TV call
+String tvClean(const String& s) {
+  String o; for (unsigned i = 0; i < s.length() && o.length() < 70; i++) { char ch = s[i]; if (ch >= 32 && ch < 127 && ch != ';' && ch != '|') o += ch; }
+  return o;
+}
+void tvEvent(const String& brand, const char* action, bool ok, int status, unsigned long ms, const String& detail) {
+  tvEventSeq++;
+  String e = String(tvEventSeq) + "|" + brand + "|" + action + "|" + (ok ? "1" : "0") + "|" + String(status) + "|" + String(ms) + "|" + tvClean(detail);
+  if (tvEventCount >= 8) { int c = tvEvents.indexOf(';'); tvEvents = c >= 0 ? tvEvents.substring(c + 1) : String(""); tvEventCount--; }
+  if (tvEvents.length()) tvEvents += ";";
+  tvEvents += e; tvEventCount++;
+}
+String tvStatusText(int st) {
+  if (st == 200) return "ok";
+  if (st == -1) return "could not connect: TV off, wrong address, or network control is off on the TV";
+  if (st == -2) return "no answer, or not approved on the TV in time";
+  if (st == -3) return "TV answered but did not accept the command";
+  if (st == -4) return "no TV address chosen yet";
+  if (st == 401 || st == 403) return "TV refused: not approved, or a TV setting blocks it";
+  return "HTTP " + String(st);
+}
 String rokuTag(const String& x, const char* tag) {
   String o = String("<") + tag + ">", c = String("</") + tag + ">";
   int i = x.indexOf(o); if (i < 0) return ""; i += o.length();
@@ -797,6 +829,7 @@ void findRoku() {
     rokuList += ips[i] + "|" + (nm.length() ? nm : String("Roku TV"));
   }
   if (rokuIp.length() == 0 && count > 0) rokuIp = ips[0];   // until the owner picks one in the app
+  { static int lastCount = -1; if (count != lastCount) { lastCount = count; tvEvent("roku", "discover", count > 0, count, 0, count ? "found " + String(count) + " Roku" : String("no Roku TV answered on this Wi-Fi")); } }
   remoteLog(count ? "roku tvs found: " + rokuList : String("no roku tv found on this wi-fi"));
 }
 bool rokuKey(const char* key) {
@@ -807,11 +840,12 @@ bool rokuKey(const char* key) {
     if (!h.begin(c, "http://" + rokuIp + ":8060/keypress/" + key)) return false;
     st = h.POST((uint8_t*)nullptr, 0); h.end();
     rokuLastStatus = st;
-    if (st == 200) { rokuKeyOk++; return true; }
+    if (st == 200) { rokuKeyOk++; tvLastDetail = "ok"; return true; }
     if (st == 403) break;   // TV refuses commands: a retry will not help
     delay(300);
   }
   rokuKeyFail++;
+  tvLastDetail = st == 403 ? "Roku blocks it: Control by mobile apps is Limited or Disabled" : (st <= 0 ? "Roku not reachable at " + rokuIp + " (off, asleep, or wrong address)" : "Roku answered HTTP " + String(st));
   static unsigned long lastErrLog = 0;
   if (millis() - lastErrLog > 30000) {
     lastErrLog = millis();
@@ -897,9 +931,10 @@ bool samsungSend(const char* key, bool pairing) {
   String name = b64((const uint8_t*)"Game DJ", 7);
   MiniWs ws; bool secure = true;
   String path = "/api/v2/channels/samsung.remote.control?name=" + name + (tvKey.length() ? "&token=" + tvKey : String(""));
-  if (!ws.open(rokuIp, 8002, true, path)) { secure = false; if (!ws.open(rokuIp, 8001, false, "/api/v2/channels/samsung.remote.control?name=" + name)) { rokuLastStatus = -1; return false; } }
+  if (!ws.open(rokuIp, 8002, true, path)) { secure = false; if (!ws.open(rokuIp, 8001, false, "/api/v2/channels/samsung.remote.control?name=" + name)) { rokuLastStatus = -1; tvLastDetail = "no Samsung remote service on 8002/8001 (TV off, or IP Remote / Power On with Mobile off)"; return false; } }
   String ev = ws.recv(pairing ? 30000 : 6000);   // first time: the TV shows Allow / Deny
-  if (ev.indexOf("ms.channel.connect") < 0) { ws.close(); rokuLastStatus = ev.indexOf("unauthorized") >= 0 ? 403 : -2; return false; }
+  if (ev.indexOf("ms.channel.connect") < 0) { ws.close(); rokuLastStatus = ev.indexOf("unauthorized") >= 0 ? 403 : -2;
+    tvLastDetail = ev.length() ? "Samsung: " + ev.substring(0, 60) : String("Samsung: no reply (Allow prompt not answered, or Game DJ is on the TV's Deny list)"); return false; }
   String tok = jsonString(ev, "token");
   if (tok.length() && tok != tvKey) { tvKey = tok; prefs.putString(tvPrefKey().c_str(), tvKey); }
   bool ok = true;
@@ -915,7 +950,7 @@ bool lgSend(int mute /* -1 = pair only, 0/1 = setMute */, bool pairing) {
   if (rokuIp.length() == 0) return false;
   if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() && tvPairState == "none") tvPairState = "paired"; }
   MiniWs ws;
-  if (!ws.open(rokuIp, 3001, true, "/") && !ws.open(rokuIp, 3000, false, "/")) { rokuLastStatus = -1; return false; }
+  if (!ws.open(rokuIp, 3001, true, "/") && !ws.open(rokuIp, 3000, false, "/")) { rokuLastStatus = -1; tvLastDetail = "no LG webOS service on 3001/3000 (TV off, or LG Connect Apps off)"; return false; }
   String reg = String("{\"type\":\"register\",\"id\":\"reg0\",\"payload\":{\"forcePairing\":false,\"pairingType\":\"PROMPT\",") +
     (tvKey.length() ? "\"client-key\":\"" + tvKey + "\"," : String("")) +
     "\"manifest\":{\"manifestVersion\":1,\"appVersion\":\"1.0\",\"permissions\":[\"CONTROL_AUDIO\",\"READ_INSTALLED_APPS\"]}}}";
@@ -926,14 +961,15 @@ bool lgSend(int mute /* -1 = pair only, 0/1 = setMute */, bool pairing) {
     if (m.length() == 0) break;
     if (m.indexOf("\"registered\"") >= 0) { registered = true; String k = jsonString(m, "client-key");
       if (k.length() && k != tvKey) { tvKey = k; prefs.putString(tvPrefKey().c_str(), tvKey); } break; }
-    if (m.indexOf("\"error\"") >= 0) { rokuLastStatus = 403; ws.close(); return false; }
+    if (m.indexOf("\"error\"") >= 0) { rokuLastStatus = 403; tvLastDetail = "LG: " + m.substring(0, 60); ws.close(); return false; }
   }
-  if (!registered) { ws.close(); rokuLastStatus = -2; return false; }
+  if (!registered) { ws.close(); rokuLastStatus = -2; tvLastDetail = "LG: not registered (Accept prompt not answered)"; return false; }
   bool ok = true;
   if (mute >= 0) {
     ws.send(String("{\"type\":\"request\",\"id\":\"m1\",\"uri\":\"ssap://audio/setMute\",\"payload\":{\"mute\":") + (mute ? "true" : "false") + "}}");
     String r = ws.recv(3000);
     ok = r.indexOf("\"returnValue\":true") >= 0 || r.indexOf("\"response\"") >= 0;
+    if (!ok) tvLastDetail = "LG: " + (r.length() ? r.substring(0, 60) : String("no reply to setMute"));
   }
   ws.close();
   rokuLastStatus = ok ? 200 : -3;
@@ -965,6 +1001,7 @@ bool vizioStartPair() {
   String out; int st = vizioPut("/pairing/start", "{\"DEVICE_ID\":\"" + vizioId() + "\",\"DEVICE_NAME\":\"Game DJ\"}", out, false);
   vizioReqToken = jsonNumber(out, "PAIRING_REQ_TOKEN");
   rokuLastStatus = st;
+  tvLastDetail = st <= 0 ? String("no Vizio SmartCast service on 7345/9000") : "Vizio RESULT " + jsonString(out, "RESULT");
   return st == 200 && vizioReqToken >= 0;
 }
 bool vizioFinishPair(const String& pin) {
@@ -972,40 +1009,173 @@ bool vizioFinishPair(const String& pin) {
   String out; int st = vizioPut("/pairing/pair", "{\"DEVICE_ID\":\"" + vizioId() + "\",\"CHALLENGE_TYPE\":1,\"RESPONSE_VALUE\":\"" + pin + "\",\"PAIRING_REQ_TOKEN\":" + String(vizioReqToken) + "}", out, false);
   String tok = jsonString(out, "AUTH_TOKEN");
   rokuLastStatus = st;
+  tvLastDetail = "Vizio RESULT " + jsonString(out, "RESULT") + (tok.length() ? "" : " (wrong or expired PIN?)");
   if (st == 200 && tok.length()) { tvKey = tok; prefs.putString(tvPrefKey().c_str(), tvKey); return true; }
   return false;
 }
 bool vizioMute(bool on) {
-  if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() == 0) { rokuLastStatus = 403; return false; } }
+  if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() == 0) { rokuLastStatus = 403; tvLastDetail = "Vizio not paired yet"; return false; } }
   String out; int st = vizioPut("/key_command/", String("{\"KEYLIST\":[{\"CODESET\":5,\"CODE\":") + (on ? "3" : "2") + ",\"ACTION\":\"KEYPRESS\"}]}", out, true);
   bool ok = st == 200 && out.indexOf("SUCCESS") >= 0;
   rokuLastStatus = ok ? 200 : (out.indexOf("BLOCKED") >= 0 || out.indexOf("UNAUTHORIZED") >= 0 ? 403 : st);
+  tvLastDetail = st <= 0 ? String("no Vizio SmartCast service on 7345/9000") : "Vizio RESULT " + jsonString(out, "RESULT");
   return ok;
 }
 
 // Sony Bravia: IP control over HTTP with a pre-shared key the owner sets on the TV and types in the app
 // ("tv_psk"). Explicit mute on/off.
 bool sonyMute(bool on) {
-  if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() == 0) { rokuLastStatus = 403; return false; } }
+  if (tvKey.length() == 0) { tvKey = prefs.getString(tvPrefKey().c_str(), ""); if (tvKey.length() == 0) { rokuLastStatus = 403; tvLastDetail = "Sony pre-shared key not entered yet"; return false; } }
   WiFiClient c; HTTPClient h; h.setTimeout(3000);
-  if (!h.begin(c, "http://" + rokuIp + "/sony/audio")) { rokuLastStatus = -1; return false; }
+  if (!h.begin(c, "http://" + rokuIp + "/sony/audio")) { rokuLastStatus = -1; tvLastDetail = "bad Sony address"; return false; }
   h.addHeader("Content-Type", "application/json");
   h.addHeader("X-Auth-PSK", tvKey);
   int st = h.POST(String("{\"method\":\"setAudioMute\",\"id\":601,\"params\":[{\"status\":") + (on ? "true" : "false") + "}],\"version\":\"1.0\"}");
   String out = st > 0 ? h.getString() : ""; h.end();
   bool ok = st == 200 && out.indexOf("\"result\"") >= 0;
   rokuLastStatus = ok ? 200 : (st == 403 || out.indexOf("403") >= 0 ? 403 : st);
+  tvLastDetail = st <= 0 ? String("no Sony IP control on port 80 (Remote device settings > Control remotely off?)") : "Sony HTTP " + String(st) + " " + out.substring(0, 50);
   return ok;
+}
+
+// Fire TV (Fire TV Edition TVs and Fire TV sticks/cubes): network ADB on port 5555. The owner turns on
+// ADB debugging on the Fire TV once; on "Pair with TV" the unit makes its own RSA key (kept in flash)
+// and the Fire TV asks "Allow USB debugging?" (tick Always allow). Mute = KEYCODE_VOLUME_MUTE (164), a toggle.
+// Whether a given Fire TV actually mutes its speakers on that key is what the event log will tell us.
+const uint32_t A_CNXN = 0x4e584e43, A_AUTH = 0x48545541, A_OPEN = 0x4e45504f, A_OKAY = 0x59414b4f, A_CLSE = 0x45534c43, A_WRTE = 0x45545257;
+mbedtls_pk_context adbPk; bool adbKeyReady = false;
+static int espRng(void*, unsigned char* out, size_t n) { esp_fill_random(out, n); return 0; }
+
+bool adbLoadKey(bool create) {
+  if (adbKeyReady) return true;
+  mbedtls_pk_init(&adbPk);
+  size_t len = prefs.getBytesLength("adbk");
+  if (len > 0 && len < 2000) {
+    uint8_t* buf = (uint8_t*)malloc(len); prefs.getBytes("adbk", buf, len);
+    int r = mbedtls_pk_parse_key(&adbPk, buf, len, nullptr, 0); free(buf);
+    if (r == 0) { adbKeyReady = true; return true; }
+    mbedtls_pk_free(&adbPk); mbedtls_pk_init(&adbPk);
+  }
+  if (!create) return false;
+  unsigned long t0 = millis();
+  if (mbedtls_pk_setup(&adbPk, mbedtls_pk_info_from_type(MBEDTLS_PK_RSA)) != 0 ||
+      mbedtls_rsa_gen_key(mbedtls_pk_rsa(adbPk), espRng, nullptr, 2048, 65537) != 0) {
+    tvEvent("firetv", "keygen", false, -3, millis() - t0, "could not make the unit's key"); return false; }
+  const size_t CAP = 1800; uint8_t* der = (uint8_t*)malloc(CAP);
+  int l = mbedtls_pk_write_key_der(&adbPk, der, CAP);
+  if (l > 0) prefs.putBytes("adbk", der + CAP - l, l);
+  free(der);
+  tvEvent("firetv", "keygen", l > 0, l > 0 ? 200 : -3, millis() - t0, "unit key made");
+  adbKeyReady = l > 0; return adbKeyReady;
+}
+
+// Android's RSAPublicKey format, base64, plus a name. This is what the Fire TV shows a fingerprint of.
+String adbPubKey() {
+  mbedtls_rsa_context* rsa = mbedtls_pk_rsa(adbPk);
+  mbedtls_mpi N, E, R; mbedtls_mpi_init(&N); mbedtls_mpi_init(&E); mbedtls_mpi_init(&R);
+  mbedtls_rsa_export(rsa, &N, nullptr, nullptr, nullptr, &E);
+  uint8_t* k = (uint8_t*)calloc(524, 1);
+  uint32_t words = 64; memcpy(k, &words, 4);
+  mbedtls_mpi_write_binary_le(&N, k + 8, 256);
+  uint32_t n0; memcpy(&n0, k + 8, 4);
+  uint32_t inv = n0; for (int i = 0; i < 5; i++) inv *= 2 - n0 * inv;   // n0^-1 mod 2^32
+  uint32_t n0inv = (uint32_t)(0 - inv); memcpy(k + 4, &n0inv, 4);
+  mbedtls_mpi_lset(&R, 1); mbedtls_mpi_shift_l(&R, 4096); mbedtls_mpi_mod_mpi(&R, &R, &N);
+  mbedtls_mpi_write_binary_le(&R, k + 264, 256);
+  uint32_t e = 65537; memcpy(k + 520, &e, 4);
+  String out = b64(k, 524) + " gamedj@" + deviceId.substring(8);
+  free(k); mbedtls_mpi_free(&N); mbedtls_mpi_free(&E); mbedtls_mpi_free(&R);
+  return out;
+}
+
+bool adbReadFull(WiFiClient& c, uint8_t* b, size_t n, unsigned long ms) {
+  unsigned long t = millis(); size_t got = 0;
+  while (got < n) { int a = c.available(); if (a > 0) { got += c.read(b + got, min((size_t)a, n - got)); continue; }
+    if (!c.connected() || millis() - t > ms) return false; delay(5); }
+  return true;
+}
+void adbSend(WiFiClient& c, uint32_t cmd, uint32_t a0, uint32_t a1, const uint8_t* d, uint32_t n) {
+  uint32_t sum = 0; for (uint32_t i = 0; i < n; i++) sum += d[i];
+  uint32_t h[6] = { cmd, a0, a1, n, sum, cmd ^ 0xFFFFFFFF };
+  c.write((const uint8_t*)h, 24); if (n) c.write(d, n);
+}
+bool adbRead(WiFiClient& c, uint32_t& cmd, uint32_t& a0, uint32_t& a1, uint8_t* buf, uint32_t cap, uint32_t& n, unsigned long ms) {
+  uint32_t h[6]; if (!adbReadFull(c, (uint8_t*)h, 24, ms)) return false;
+  cmd = h[0]; a0 = h[1]; a1 = h[2]; uint32_t len = h[3]; n = 0;
+  if (len > 65536) return false;
+  while (len > 0) { uint8_t tmp[64]; uint32_t k = len > 64 ? 64 : len; if (!adbReadFull(c, tmp, k, ms)) return false;
+    for (uint32_t i = 0; i < k; i++) if (n < cap) buf[n++] = tmp[i]; len -= k; }
+  return true;
+}
+// 200 connected, 403 key not approved on the TV, -1 no connection, -2 no answer, -3 protocol error.
+int adbConnect(WiFiClient& c, bool pairing) {
+  if (!adbLoadKey(pairing)) { tvLastDetail = "Fire TV not paired yet (no unit key)"; return 403; }
+  c.setTimeout(3);
+  if (!c.connect(rokuIp.c_str(), 5555, 3000)) { tvLastDetail = "nothing on port 5555: ADB debugging is off, or Fire TV off/asleep"; return -1; }
+  adbSend(c, A_CNXN, 0x01000000, 4096, (const uint8_t*)"host::\0", 7);
+  uint8_t buf[256]; uint32_t cmd, a0, a1, n; bool sentSig = false, sentPub = false;
+  while (true) {
+    if (!adbRead(c, cmd, a0, a1, buf, sizeof(buf), n, sentPub ? 30000 : 5000)) {
+      tvLastDetail = sentPub ? "Fire TV did not approve: Allow USB debugging prompt not answered" : "Fire TV did not answer the ADB handshake";
+      return sentPub ? 403 : -2; }
+    if (cmd == A_CNXN) { tvLastDetail = "ok"; return 200; }
+    if (cmd != A_AUTH || a0 != 1) { tvLastDetail = "unexpected ADB reply"; return -3; }
+    if (!sentSig) {
+      uint8_t sig[256];
+      if (n != 20 || mbedtls_rsa_pkcs1_sign(mbedtls_pk_rsa(adbPk), espRng, nullptr, MBEDTLS_RSA_PRIVATE, MBEDTLS_MD_SHA1, 20, buf, sig) != 0) { tvLastDetail = "could not sign ADB token"; return -3; }
+      adbSend(c, A_AUTH, 2, 0, sig, 256); sentSig = true; continue;
+    }
+    if (!sentPub && pairing) {
+      String pk = adbPubKey(); adbSend(c, A_AUTH, 3, 0, (const uint8_t*)pk.c_str(), pk.length() + 1); sentPub = true; continue;
+    }
+    tvLastDetail = pairing ? "Fire TV refused the unit's key" : "Fire TV no longer trusts the unit: tap Pair with TV again";
+    return 403;
+  }
+}
+int adbShell(const char* command) {
+  WiFiClient c; int st = adbConnect(c, false);
+  if (st != 200) { c.stop(); return st; }
+  String svc = String("shell:") + command;
+  adbSend(c, A_OPEN, 1, 0, (const uint8_t*)svc.c_str(), svc.length() + 1);
+  uint8_t buf[128]; uint32_t cmd, a0, a1, n; bool opened = false; unsigned long t = millis();
+  while (millis() - t < 4000) {
+    if (!adbRead(c, cmd, a0, a1, buf, sizeof(buf), n, 3000)) break;
+    if (cmd == A_OKAY) opened = true;
+    else if (cmd == A_WRTE) adbSend(c, A_OKAY, 1, a0, nullptr, 0);
+    else if (cmd == A_CLSE) { adbSend(c, A_CLSE, 1, a0, nullptr, 0); break; }
+  }
+  c.stop();
+  tvLastDetail = opened ? "Fire TV accepted the mute key" : "Fire TV did not open a shell";
+  return opened ? 200 : -3;
+}
+bool fireMute() {
+  int st = adbShell("input keyevent 164");
+  rokuLastStatus = st;
+  if (st == 403) tvPairState = "failed";   // lets the owner tap Pair with TV again
+  return st == 200;
+}
+bool firePair() {
+  WiFiClient c; int st = adbConnect(c, true); c.stop();
+  rokuLastStatus = st;
+  if (st == 200) { tvKey = "1"; prefs.putString(tvPrefKey().c_str(), tvKey); }
+  return st == 200;
 }
 
 // One place that mutes or unmutes whatever TV brand the owner picked. Returns true when the TV said OK.
 bool tvSetMute(bool want) {
-  bool ok;
+  bool ok; unsigned long t0 = millis(); tvLastDetail = "";
+  if (rokuIp.length() == 0) { rokuLastStatus = -4; tvEvent(tvBrand, want ? "mute" : "unmute", false, -4, 0, tvStatusText(-4)); return false; }
   if (tvBrand == "samsung") ok = samsungSend("KEY_MUTE", false);          // toggle, like Roku
   else if (tvBrand == "lg") ok = lgSend(want ? 1 : 0, false);           // explicit on/off
   else if (tvBrand == "vizio") ok = vizioMute(want);                     // explicit on/off
   else if (tvBrand == "sony") ok = sonyMute(want);                       // explicit on/off
-  else return rokuKey("VolumeMute");                                     // Roku counts its own results
+  else if (tvBrand == "firetv") ok = fireMute();                         // toggle
+  else {                                                                 // Roku counts its own results
+    ok = rokuKey("VolumeMute");
+    tvEvent("roku", want ? "mute" : "unmute", ok, rokuLastStatus, millis() - t0, tvLastDetail.length() ? tvLastDetail : tvStatusText(rokuLastStatus));
+    return ok;
+  }
+  tvEvent(tvBrand, want ? "mute" : "unmute", ok, rokuLastStatus, millis() - t0, tvLastDetail.length() ? tvLastDetail : tvStatusText(rokuLastStatus));
   if (ok) rokuKeyOk++; else {
     rokuKeyFail++;
     static unsigned long lastErr = 0;
@@ -1017,17 +1187,20 @@ bool tvSetMute(bool want) {
 }
 
 void tvPair() {
+  unsigned long t0 = millis(); tvLastDetail = "";
   if (tvBrand == "vizio") {   // step 1: TV shows a PIN; step 2 happens when the app sends tv_pin
     tvPairState = vizioStartPair() ? "pin_needed" : "failed";
+    tvEvent("vizio", "pair", tvPairState == "pin_needed", rokuLastStatus, millis() - t0, tvPairState == "pin_needed" ? String("PIN shown on TV") : tvLastDetail);
     remoteLog("vizio pairing at " + rokuIp + ": " + (tvPairState == "pin_needed" ? String("enter the PIN shown on the TV in the app") : "could not start (status " + String(rokuLastStatus) + ")"));
     return;
   }
-  if (tvBrand != "samsung" && tvBrand != "lg") return;
+  if (tvBrand != "samsung" && tvBrand != "lg" && tvBrand != "firetv") return;
   tvPairState = "waiting";
   remoteLog("pairing with " + tvBrand + " tv at " + rokuIp + ": accept Game DJ on the TV screen");
-  bool ok = tvBrand == "samsung" ? samsungSend(nullptr, true) : lgSend(-1, true);
+  bool ok = tvBrand == "samsung" ? samsungSend(nullptr, true) : tvBrand == "lg" ? lgSend(-1, true) : firePair();
   tvPairState = ok && tvKey.length() ? "paired" : (ok && tvBrand == "samsung" ? "paired" : "failed");
-  remoteLog("tv pairing " + tvPairState);
+  tvEvent(tvBrand, "pair", tvPairState == "paired", rokuLastStatus, millis() - t0, tvLastDetail.length() ? tvLastDetail : tvStatusText(rokuLastStatus));
+  remoteLog("tv pairing " + tvPairState + (tvLastDetail.length() ? ": " + tvLastDetail : String("")));
 }
 
 // Finds Samsung and LG TVs (SSDP) so the app can pre-fill the brand for the owner to confirm.
@@ -1054,13 +1227,27 @@ void findOtherTvs() {
     }
   }
   udp.stop();
+  // Fire TV: answers mDNS "_amzn-wplay._tcp" (sticks and Fire TV Edition TVs).
+  { static bool mdnsUp = false;
+    if (!mdnsUp) { mdnsUp = mdns_init() == ESP_OK; if (mdnsUp) mdns_hostname_set(("gamedj-" + deviceId.substring(8)).c_str()); }
+    mdns_result_t* res = nullptr;
+    if (mdnsUp && mdns_query_ptr("_amzn-wplay", "_tcp", 2500, 8, &res) == ESP_OK) {
+      for (mdns_result_t* r = res; r && count < 8; r = r->next)
+        for (mdns_ip_addr_t* a = r->addr; a; a = a->next) {
+          if (a->addr.type != ESP_IPADDR_TYPE_V4) continue;
+          String ip = IPAddress(a->addr.u_addr.ip4.addr).toString(); String tag = "firetv|" + ip;
+          if (found.indexOf(tag) < 0) { if (found.length()) found += ";"; found += tag + "|Fire TV"; count++; }
+          break; }
+      mdns_query_results_free(res); } }
   tvList = found;
+  { static String lastFound = "~"; if (found != lastFound) { lastFound = found;
+      tvEvent("other", "discover", count > 0, count, 0, count ? "found: " + found.substring(0, 60) : String("no Samsung, LG, Vizio, Sony or Fire TV answered")); } }
   if (count) remoteLog("other tvs found: " + tvList);
 }
 
 void applyTvBrand(const String& resp) {
   String b = jsonString(resp, "tv_brand");
-  if (b.length() && b != tvBrand && (b == "roku" || b == "samsung" || b == "lg" || b == "vizio" || b == "sony")) {
+  if (b.length() && b != tvBrand && (b == "roku" || b == "samsung" || b == "lg" || b == "vizio" || b == "sony" || b == "firetv")) {
     tvBrand = b; prefs.putString("tvbrand", tvBrand);
     tvKey = prefs.getString(tvPrefKey().c_str(), "");
     tvPairState = tvKey.length() ? "paired" : "none";
@@ -1070,13 +1257,16 @@ void applyTvBrand(const String& resp) {
   if (k >= 0) { int t = resp.indexOf("true", k); if (t >= 0 && t < k + 14 && tvPairState != "paired" && tvPairState != "pin_needed" && audioSource == AUDIO_TV) tvPair(); }
   String pin = jsonString(resp, "tv_pin");      // Vizio: PIN the owner read off the TV
   if (tvBrand == "vizio" && tvPairState == "pin_needed" && pin.length() >= 4 && pin.length() <= 6) {
+    unsigned long t0 = millis();
     tvPairState = vizioFinishPair(pin) ? "paired" : "failed";
+    tvEvent("vizio", "pair_pin", tvPairState == "paired", rokuLastStatus, millis() - t0, tvLastDetail);
     remoteLog("vizio pairing " + tvPairState);
   }
   String psk = jsonString(resp, "tv_psk");      // Sony: pre-shared key the owner set on the TV
   if (tvBrand == "sony" && psk.length() >= 1 && psk.length() <= 32 && psk != tvKey) {
     tvKey = psk; prefs.putString(tvPrefKey().c_str(), tvKey);
     tvPairState = "paired";
+    tvEvent("sony", "key_saved", true, 200, 0, "pre-shared key saved; next mute tests it");
     remoteLog("sony key saved for " + rokuIp);
   }
 }
@@ -1233,6 +1423,7 @@ void sendSnapshot() {
   if (tvList.length()) snapHttp.addHeader("X-Tv-List", tvList.substring(0, 400));
   snapHttp.addHeader("X-Tv-Brand", tvBrand);
   snapHttp.addHeader("X-Tv-Pair", tvPairState);
+  if (tvEvents.length()) snapHttp.addHeader("X-Tv-Events", tvEvents.substring(0, 900));
   snapHttp.addHeader("X-Wifi-Saved", savedNetworkList().substring(0, 200));
   if (wifiScanList.length()) snapHttp.addHeader("X-Wifi-Scan", wifiScanList.substring(0, 500));
   if (wifiActionDone.length()) snapHttp.addHeader("X-Wifi-Action-Done", wifiActionDone);
@@ -1246,6 +1437,7 @@ void sendSnapshot() {
   esp_camera_fb_return(fb);
 
   if (status == 200) {
+    tvEvents = ""; tvEventCount = 0;   // the server has them now; anything new goes out on the next check
     String resp = snapHttp.getString();
     snapHttp.end();
     { static unsigned long lastOk = 0;
